@@ -84,6 +84,6 @@ The app expects your backend to use the API paths and payload shapes documented 
 ## Security notes
 
 - JWT tokens are stored in browser local storage in this demo. For a higher-security production deployment, consider secure HttpOnly cookies and a reviewed CSRF/session strategy.
-- Never expose Gemini/OpenAI provider keys in `VITE_*` environment variables.
+- Never expose Groq/AI provider keys in `VITE_*` environment variables.
 - The AI assistant must not execute arbitrary SQL or trust a store slug supplied by a client without validating it against the authenticated user's memberships.
 - Treat the storefront cart as a preview only until checkout and order endpoints exist.

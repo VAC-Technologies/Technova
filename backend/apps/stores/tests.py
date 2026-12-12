@@ -10,7 +10,16 @@ from PIL import Image
 from rest_framework.test import APITestCase
 from rest_framework import status
 from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
-from google.genai.errors import ServerError
+from .assistant_service import (
+    GROQ_MAX_COMPLETION_TOKENS,
+    GROQ_MAX_INPUT_TOKENS,
+    GroqAPIError,
+    answer_inventory_question,
+    build_groq_user_content,
+    estimate_tokens,
+    inventory_facts,
+    select_facts_for_question,
+)
 import json
 import hashlib
 import hmac
@@ -240,7 +249,7 @@ class InventoryAssistantTests(APITestCase):
         self.product=Product.objects.create(store=self.store,category=self.category,name='Green Tea',sku='TEA-1',price='4.50',stock=2,low_stock_threshold=5)
         self.client.force_authenticate(self.owner)
 
-    @override_settings(GEMINI_API_KEY='test-key',GEMINI_MODEL='test-model')
+    @override_settings(GROQ_API_KEY='test-key', GROQ_MODEL='openai/gpt-oss-120b')
     @patch('apps.stores.assistant_views.answer_inventory_question', return_value='Green Tea has 2 units.')
     def test_assistant_uses_scoped_inventory_and_returns_evidence(self, mocked):
         response=self.client.post('/api/ai/chat/',{'store_slug':'inventory','question':'What is low? '},format='json')
@@ -249,7 +258,7 @@ class InventoryAssistantTests(APITestCase):
         self.assertEqual(response.data['evidence']['low_stock'][0]['name'],'Green Tea')
         mocked.assert_called_once()
 
-    @override_settings(GEMINI_API_KEY='test-key',GEMINI_MODEL='test-model')
+    @override_settings(GROQ_API_KEY='test-key', GROQ_MODEL='openai/gpt-oss-120b')
     @patch('apps.stores.assistant_views.answer_inventory_question', return_value='One real order is present.')
     def test_assistant_evidence_contains_store_scoped_order_aggregates(self, mocked):
         order=Order.objects.create(store=self.store,status=Order.Status.DELIVERED,total='9.00')
@@ -264,27 +273,86 @@ class InventoryAssistantTests(APITestCase):
         self.assertIn('end_date_exclusive',facts['sales_reports']['this_month'])
         self.assertEqual(facts['sales_reports']['currency'],'not configured on the store')
 
-    @override_settings(GEMINI_API_KEY='',GEMINI_MODEL='')
+    @override_settings(GROQ_API_KEY='test-key', GROQ_MODEL='openai/gpt-oss-120b')
+    def test_groq_request_uses_low_reasoning_token_cap_and_compact_facts(self):
+        order=Order.objects.create(store=self.store,status=Order.Status.DELIVERED,total='9.00')
+        OrderItem.objects.create(order=order,product=self.product,name='Green Tea',quantity=2,unit_price='4.50')
+        facts=inventory_facts(self.store)
+
+        low_facts=select_facts_for_question('Which products are low on stock?', facts)
+        self.assertIn('low_stock', low_facts)
+        self.assertNotIn('sales_reports', low_facts)
+
+        unclear_facts=select_facts_for_question('How is my business doing?', facts)
+        self.assertIn('low_stock', unclear_facts)
+        self.assertIn('sales_reports', unclear_facts)
+        self.assertIn('inventory', unclear_facts)
+        self.assertNotIn('supporting_orders', unclear_facts['sales_reports']['today'])
+
+        user_content=build_groq_user_content('How is my business doing?', facts)
+        self.assertLessEqual(estimate_tokens(user_content) + GROQ_MAX_COMPLETION_TOKENS, 8000)
+
+        mock_resp=Mock()
+        mock_resp.status_code=200
+        mock_resp.json.return_value={
+            'choices': [{'message': {'content': 'Green Tea is low (2 units).'}, 'finish_reason': 'stop'}]
+        }
+        with patch('apps.stores.assistant_service.httpx.post', return_value=mock_resp) as mocked_post:
+            answer=answer_inventory_question('What is low?', facts)
+            self.assertEqual(answer, 'Green Tea is low (2 units).')
+            sent=mocked_post.call_args.kwargs['json']
+            self.assertEqual(sent['model'], 'openai/gpt-oss-120b')
+            self.assertEqual(sent['reasoning_effort'], 'low')
+            self.assertIs(sent['include_reasoning'], False)
+            self.assertEqual(sent['max_completion_tokens'], 800)
+
+    @override_settings(GROQ_API_KEY='test-key', GROQ_MODEL='openai/gpt-oss-120b')
+    def test_groq_empty_or_truncated_reply_returns_clear_error(self):
+        mock_resp=Mock()
+        mock_resp.status_code=200
+        mock_resp.json.return_value={
+            'choices': [{'message': {'content': ''}, 'finish_reason': 'length'}]
+        }
+        with patch('apps.stores.assistant_service.httpx.post', return_value=mock_resp):
+            response=self.client.post('/api/ai/chat/',{'store_slug':'inventory','question':'How much stock?'},format='json')
+            self.assertEqual(response.status_code,status.HTTP_502_BAD_GATEWAY)
+            self.assertIn('empty answer',response.data['detail'])
+
+    @override_settings(GROQ_API_KEY='test-key', GROQ_MODEL='openai/gpt-oss-120b')
+    @patch('apps.stores.assistant_views.answer_inventory_question', side_effect=GroqAPIError(429))
+    def test_assistant_reports_groq_rate_limit(self, mocked):
+        response=self.client.post('/api/ai/chat/',{'store_slug':'inventory','question':'How much stock?'},format='json')
+        self.assertEqual(response.status_code,status.HTTP_429_TOO_MANY_REQUESTS)
+        self.assertIn('rate limited',response.data['detail'])
+
+    @override_settings(GROQ_API_KEY='test-key', GROQ_MODEL='openai/gpt-oss-120b')
+    @patch('apps.stores.assistant_views.answer_inventory_question', side_effect=RuntimeError('assistant_prompt_too_large'))
+    def test_assistant_reports_prompt_too_large(self, mocked):
+        response=self.client.post('/api/ai/chat/',{'store_slug':'inventory','question':'How much stock?'},format='json')
+        self.assertEqual(response.status_code,status.HTTP_413_REQUEST_ENTITY_TOO_LARGE)
+        self.assertLessEqual(GROQ_MAX_INPUT_TOKENS + GROQ_MAX_COMPLETION_TOKENS, 8000)
+
+    @override_settings(GROQ_API_KEY='', GROQ_MODEL='')
     def test_assistant_reports_missing_configuration(self):
         response=self.client.post('/api/ai/chat/',{'store_slug':'inventory','question':'How much stock?'},format='json')
         self.assertEqual(response.status_code,status.HTTP_503_SERVICE_UNAVAILABLE)
 
-    @override_settings(GEMINI_API_KEY='test-key',GEMINI_MODEL='test-model')
+    @override_settings(GROQ_API_KEY='test-key', GROQ_MODEL='openai/gpt-oss-120b')
     @patch('apps.stores.assistant_views.answer_inventory_question', side_effect=Exception('upstream'))
     def test_assistant_handles_provider_failure_without_leaking_error(self, mocked):
         response=self.client.post('/api/ai/chat/',{'store_slug':'inventory','question':'How much stock?'},format='json')
         self.assertEqual(response.status_code,status.HTTP_502_BAD_GATEWAY)
         self.assertNotIn('upstream',str(response.data))
 
-    @override_settings(GEMINI_API_KEY='test-key',GEMINI_MODEL='test-model')
+    @override_settings(GROQ_API_KEY='test-key', GROQ_MODEL='openai/gpt-oss-120b')
     @patch('apps.stores.assistant_views.answer_inventory_question', side_effect=__import__('httpx').ConnectError('secret request detail'))
     def test_assistant_reports_connectivity_failure_without_upstream_details(self, mocked):
         response=self.client.post('/api/ai/chat/',{'store_slug':'inventory','question':'How much stock?'},format='json')
         self.assertEqual(response.status_code,status.HTTP_502_BAD_GATEWAY)
-        self.assertIn('could not connect to Gemini',response.data['detail'])
+        self.assertIn('could not connect to Groq',response.data['detail'])
         self.assertNotIn('secret request detail',str(response.data))
 
-    @override_settings(GEMINI_API_KEY='test-key',GEMINI_MODEL='test-model')
+    @override_settings(GROQ_API_KEY='test-key', GROQ_MODEL='openai/gpt-oss-120b')
     @patch('apps.stores.assistant_views.answer_inventory_question', side_effect=__import__('httpx').ReadTimeout('sensitive timeout detail'))
     def test_assistant_reports_timeout_as_gateway_timeout(self, mocked):
         response=self.client.post('/api/ai/chat/',{'store_slug':'inventory','question':'How much stock?'},format='json')
@@ -292,15 +360,14 @@ class InventoryAssistantTests(APITestCase):
         self.assertIn('15 second timeout',response.data['detail'])
         self.assertNotIn('sensitive timeout detail',str(response.data))
 
-    @override_settings(GEMINI_API_KEY='test-key',GEMINI_MODEL='test-model')
-    @patch('apps.stores.assistant_views.answer_inventory_question', side_effect=ServerError(504, {'error': {'message': 'private provider detail'}}, None))
-    def test_assistant_preserves_gemini_deadline_status(self, mocked):
+    @override_settings(GROQ_API_KEY='test-key', GROQ_MODEL='openai/gpt-oss-120b')
+    @patch('apps.stores.assistant_views.answer_inventory_question', side_effect=GroqAPIError(504))
+    def test_assistant_preserves_groq_deadline_status(self, mocked):
         response=self.client.post('/api/ai/chat/',{'store_slug':'inventory','question':'How much stock?'},format='json')
         self.assertEqual(response.status_code,status.HTTP_504_GATEWAY_TIMEOUT)
         self.assertIn('exceeded its response deadline',response.data['detail'])
-        self.assertNotIn('private provider detail',str(response.data))
 
-    @override_settings(GEMINI_API_KEY='test-key',GEMINI_MODEL='test-model')
+    @override_settings(GROQ_API_KEY='test-key', GROQ_MODEL='openai/gpt-oss-120b')
     @patch('apps.stores.assistant_views.answer_inventory_question', return_value='Answer')
     def test_assistant_cannot_read_another_store(self, mocked):
         self.client.force_authenticate(self.other)

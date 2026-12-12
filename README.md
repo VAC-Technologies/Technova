@@ -1,12 +1,12 @@
 ﻿# SmartStore AI
 
-SmartStore AI is a React + TypeScript + Vite storefront workspace backed by Django REST Framework. The backend uses MySQL for its configured database, JWT authentication, store-scoped APIs, optional Gemini inventory chat, and bounded CSV/XLSX product import.
+SmartStore AI is a React + TypeScript + Vite storefront workspace backed by Django REST Framework. The backend uses MySQL for its configured database, JWT authentication, store-scoped APIs, optional Groq inventory chat, and bounded CSV/XLSX product import.
 
 ## Local setup
 
 Configure `backend/.env` from `backend/.env.example`. Keep real credentials only in the ignored `.env` file. The settings load that file directly; values are never needed in source control.
 
-Required settings include `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `DB_PORT`, and a Gemini API key/model for AI chat. The default frontend API base is `http://127.0.0.1:8000/api`; set `VITE_API_BASE_URL` if your backend is elsewhere. CORS defaults allow Vite on ports 5173 and 5174.
+Required settings include `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `DB_PORT`, and a Groq API key/model (`GROQ_API_KEY`, `GROQ_MODEL=openai/gpt-oss-120b`) for AI chat. The default frontend API base is `http://127.0.0.1:8000/api`; set `VITE_API_BASE_URL` if your backend is elsewhere. CORS defaults allow Vite on ports 5173 and 5174.
 
 Checkout uses `ORDER_CURRENCY=INR` and `ORDER_DELIVERY_CHARGE=0.00` by default. COD works without a payment provider. Razorpay is disabled until `RAZORPAY_MODE=test`, `RAZORPAY_KEY_ID` (`rzp_test_…`) and `RAZORPAY_KEY_SECRET` are set in the ignored `backend/.env` file. Never put the secret in a `VITE_` variable. Set real credentials and `RAZORPAY_MODE=live` only for an intentional production launch.
 
@@ -42,7 +42,7 @@ All paths are prefixed with `/api/`. Protected routes require `Authorization: Be
 - `POST /stores/{slug}/products/import/` accepts CSV or XLSX, limited to 10 MB. Send `commit=false` to preview (default), then `commit=true` to persist validated rows. Required headers: `name`, `price`, `stock`, `category`; optional headers: `sku`, `description`, `image_url`. Category must match an existing category in the same store. Spreadsheet formulas/macros are not executed; XLSM is rejected. `GET /stores/{slug}/products/import/template/` downloads an authenticated store-aware XLSX template.
 - `GET, PATCH /stores/{slug}/theme/`; `POST /stores/{slug}/publish/` records publication intent and returns a relative path. It does not deploy hosting, DNS, or a custom domain.
 - `GET /stores/{slug}/analytics/` returns the supported recent order and low-stock summary. Revenue/order history remains unavailable until order records exist.
-- `POST /ai/chat/` accepts `{ "store_slug": "...", "question": "..." }`. It requires authentication and store membership. The backend sends bounded inventory facts for that store to Gemini; it provides no database tools. Rate limit: 10 requests per minute per user. The endpoint returns 503 when Gemini configuration is missing and a generic 502 on provider failure.
+- `POST /ai/chat/` accepts `{ "store_slug": "...", "question": "..." }`. It requires authentication and store membership. The backend sends compact, store-scoped inventory facts for that store to Groq (`openai/gpt-oss-120b`); it provides no database tools. Rate limit: 10 requests per minute per user. The endpoint returns 503 when Groq configuration is missing and a generic 502 on provider failure.
 - `GET /public/stores/{slug}/` and `GET /public/stores/{slug}/products/{id}/` expose published store data.
 - `GET /public/stores/{slug}/checkout/config/` exposes currency, delivery charge, COD availability and whether server-side Razorpay credentials are configured.
 - `GET /public/stores/{slug}/` serves a published store's public theme, contact details, non-demo categories, and active products for that store only. Customer product responses omit SKU and internal low-stock thresholds.
@@ -56,7 +56,7 @@ All paths are prefixed with `/api/`. Protected routes require `Authorization: Be
 ```powershell
 python backend\manage.py check
 python backend\manage.py makemigrations --check --dry-run
-python backend\manage.py check_gemini
+python backend\manage.py check_groq
 cd frontend\smartstore-ai-react
 npm run build
 ```
