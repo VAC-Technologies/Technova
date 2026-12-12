@@ -453,6 +453,44 @@ class CheckoutOrderTests(APITestCase):
         response,_=self.checkout()
         self.assertEqual(response.status_code,status.HTTP_401_UNAUTHORIZED)
 
+    def test_public_browsing_allows_expired_token_while_checkout_requires_valid_token(self):
+        self.client.force_authenticate(user=None)
+        expired=AccessToken.for_user(self.customer)
+        expired.set_exp(lifetime=timedelta(seconds=-1))
+        expired_auth=f'Bearer {expired}'
+
+        store_res=self.client.get('/api/public/stores/published-shop/',HTTP_AUTHORIZATION=expired_auth)
+        self.assertEqual(store_res.status_code,status.HTTP_200_OK)
+        product_res=self.client.get(f'/api/public/stores/published-shop/products/{self.product.id}/',HTTP_AUTHORIZATION=expired_auth)
+        self.assertEqual(product_res.status_code,status.HTTP_200_OK)
+        config_res=self.client.get('/api/public/stores/published-shop/checkout/config/',HTTP_AUTHORIZATION=expired_auth)
+        self.assertEqual(config_res.status_code,status.HTTP_200_OK)
+
+        body={
+            'customer_name':'Buyer', 'customer_phone':'+919876543210',
+            'delivery_address':{'line1':'1 Test Road','city':'Pune','postal_code':'411001','country':'India'},
+            'payment_method':'cod',
+            'items':[{'product_id':self.product.id,'quantity':1}],
+        }
+        expired_checkout=self.client.post(
+            '/api/public/stores/published-shop/checkout/',
+            body,
+            format='json',
+            HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
+            HTTP_AUTHORIZATION=expired_auth,
+        )
+        self.assertEqual(expired_checkout.status_code,status.HTTP_401_UNAUTHORIZED)
+
+        valid_token=str(AccessToken.for_user(self.customer))
+        valid_checkout=self.client.post(
+            '/api/public/stores/published-shop/checkout/',
+            body,
+            format='json',
+            HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
+            HTTP_AUTHORIZATION=f'Bearer {valid_token}',
+        )
+        self.assertEqual(valid_checkout.status_code,status.HTTP_201_CREATED)
+
     def test_insufficient_stock_and_foreign_store_product_create_no_order(self):
         response,_=self.checkout(quantity=99)
         self.assertEqual(response.status_code,status.HTTP_409_CONFLICT)
@@ -763,6 +801,23 @@ class Phase2ProductionHardeningTests(APITestCase):
         self.assertTrue(settings.SIMPLE_JWT.get('ROTATE_REFRESH_TOKENS'))
         self.assertTrue(settings.SIMPLE_JWT.get('BLACKLIST_AFTER_ROTATION'))
         self.assertIn('rest_framework_simplejwt.token_blacklist', settings.INSTALLED_APPS)
+
+    def test_health_check_endpoint_and_ssl_redirect_exemption(self):
+        expired = AccessToken.for_user(self.user)
+        expired.set_exp(lifetime=timedelta(seconds=-1))
+
+        ok_res = self.client.get('/api/health/', HTTP_AUTHORIZATION=f'Bearer {expired}')
+        self.assertEqual(ok_res.status_code, status.HTTP_200_OK)
+        self.assertEqual(ok_res.data, {'status': 'ok', 'database': 'ok'})
+
+        with override_settings(SECURE_SSL_REDIRECT=True, SECURE_REDIRECT_EXEMPT=[r'^api/health/?$']):
+            exempt_res = self.client.get('/api/health/')
+            self.assertEqual(exempt_res.status_code, status.HTTP_200_OK)
+
+        with patch('django.db.backends.utils.CursorWrapper.execute', side_effect=RuntimeError('db down')):
+            fail_res = self.client.get('/api/health/')
+            self.assertEqual(fail_res.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
+            self.assertEqual(fail_res.data, {'status': 'error', 'database': 'unavailable'})
 
 
 class RazorpayWebhookTests(APITestCase):

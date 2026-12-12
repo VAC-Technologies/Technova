@@ -5,7 +5,7 @@ from rest_framework_simplejwt.views import (
     TokenObtainPairView,
     TokenRefreshView,
 )
-from rest_framework.decorators import api_view, permission_classes
+from rest_framework.decorators import api_view, authentication_classes, permission_classes
 from rest_framework.response import Response
 from django.contrib.auth import get_user_model
 from django.contrib.auth.password_validation import validate_password
@@ -16,7 +16,7 @@ from rest_framework.generics import CreateAPIView
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.throttling import ScopedRateThrottle
 import logging
-from django.db import OperationalError, ProgrammingError
+from django.db import OperationalError, ProgrammingError, connections
 from rest_framework_simplejwt.tokens import RefreshToken, TokenError
 
 auth_logger = logging.getLogger('apps.accounts.auth')
@@ -126,11 +126,25 @@ def me(request):
     })
 
 
+@api_view(['GET'])
+@authentication_classes([])
+@permission_classes([AllowAny])
+def health_check(request):
+    try:
+        with connections['default'].cursor() as cursor:
+            cursor.execute('SELECT 1')
+        return Response({'status': 'ok', 'database': 'ok'})
+    except Exception:
+        auth_logger.exception('Health check database ping failed.')
+        return Response({'status': 'error', 'database': 'unavailable'}, status=503)
+
+
 router = DefaultRouter()
 router.register('stores', views.StoreViewSet, basename='store')
 
 
 urlpatterns = [
+    path('health/', health_check),
     path('auth/register/', RegisterView.as_view()),
     path('auth/login/', ThrottledTokenObtainPairView.as_view()),
     path('auth/refresh/', TokenRefreshView.as_view()),

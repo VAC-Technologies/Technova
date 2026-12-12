@@ -39,6 +39,9 @@ if not SECRET_KEY:
         raise RuntimeError('DJANGO_SECRET_KEY is required when DJANGO_DEBUG=false.')
 
 ALLOWED_HOSTS = [host.strip() for host in os.getenv('DJANGO_ALLOWED_HOSTS', 'localhost,127.0.0.1').split(',') if host.strip()]
+_render_hostname = os.getenv('RENDER_EXTERNAL_HOSTNAME', '').strip()
+if _render_hostname and _render_hostname not in ALLOWED_HOSTS:
+    ALLOWED_HOSTS.append(_render_hostname)
 
 
 # Application definition
@@ -127,8 +130,10 @@ SIMPLE_JWT = {
 # ---------------------------------------------------------------------------
 
 _is_testing = 'test' in sys.argv
+_is_collectstatic = 'collectstatic' in sys.argv
+_skip_db_requirement = _is_testing or _is_collectstatic
 
-if not _is_testing and not os.getenv('DB_NAME'):
+if not _skip_db_requirement and not os.getenv('DB_NAME'):
     raise RuntimeError(
         'DB_NAME is required. MySQL/TiDB is the configured application database; '
         'no SQLite fallback is performed.'
@@ -156,7 +161,7 @@ elif _ssl_verify:
     except ImportError:
         pass  # certifi not installed; proceeds without CA pinning
 
-if _is_testing:
+if _skip_db_requirement:
     DATABASES = {
         'default': {
             'ENGINE': 'django.db.backends.sqlite3',
@@ -249,6 +254,10 @@ CORS_ALLOW_HEADERS = list(default_headers) + [
 CSRF_TRUSTED_ORIGINS = [
     origin.strip() for origin in os.getenv('CSRF_TRUSTED_ORIGINS', '').split(',') if origin.strip()
 ]
+if _render_hostname:
+    _render_origin = f'https://{_render_hostname}'
+    if _render_origin not in CSRF_TRUSTED_ORIGINS:
+        CSRF_TRUSTED_ORIGINS.append(_render_origin)
 
 GEMINI_API_KEY = os.getenv('GEMINI_API_KEY', '')
 GEMINI_MODEL = os.getenv('GEMINI_MODEL', '')
@@ -266,6 +275,7 @@ ORDER_DELIVERY_CHARGE = os.getenv('ORDER_DELIVERY_CHARGE', '0.00')
 if not DEBUG and not _is_testing:
     SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
     SECURE_SSL_REDIRECT = True
+    SECURE_REDIRECT_EXEMPT = [r'^api/health/?$']
     SECURE_HSTS_SECONDS = 31536000
     SECURE_HSTS_INCLUDE_SUBDOMAINS = True
     SECURE_HSTS_PRELOAD = True

@@ -1,4 +1,15 @@
-const API_BASE = (import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000/api').replace(/\/$/, '')
+const configuredApiBase = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/$/, '')
+const isLocalHost =
+  typeof window !== 'undefined' &&
+  (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
+const API_BASE = configuredApiBase || (isLocalHost || !import.meta.env.PROD ? 'http://127.0.0.1:8000/api' : '')
+
+function requireApiBase(): string {
+  if (!API_BASE) {
+    throw new Error('VITE_API_BASE_URL is not configured for this deployment. Set it in Vercel and redeploy.')
+  }
+  return API_BASE
+}
 
 export type Store = {
   id: number; name: string; slug: string; logo?: string; logo_image?: string; banner_url?: string; banner_image?: string; contact_email?: string; phone?: string;
@@ -29,7 +40,7 @@ export function logout() {
   const currentAccess = accessToken || localStorage.getItem('ss_access') || ''
   accessToken = ''; refreshToken = ''
   localStorage.removeItem('ss_access'); localStorage.removeItem('ss_refresh')
-  if (currentRefresh) {
+  if (currentRefresh && API_BASE) {
     fetch(`${API_BASE}/auth/logout/`, {
       method: 'POST',
       headers: {
@@ -66,14 +77,15 @@ async function refreshAccessToken(): Promise<boolean> {
   refreshInFlight = (async () => {
     const currentRefresh = localStorage.getItem('ss_refresh') || refreshToken
     if (!currentRefresh) { expireSession(); return false }
+    const base = requireApiBase()
     let response: Response
     try {
-      response = await fetch(`${API_BASE}/auth/refresh/`, {
+      response = await fetch(`${base}/auth/refresh/`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ refresh: currentRefresh })
       })
     } catch {
-      throw new Error(`Could not reach the API at ${API_BASE}. Check that Django is running and CORS allows this frontend origin.`)
+      throw new Error(`Could not reach the API at ${base}. Check that Django is running and CORS allows this frontend origin.`)
     }
     if (!response.ok) { expireSession(currentRefresh); return false }
     let data: {access?:string;refresh?:string}
@@ -90,17 +102,28 @@ async function refreshAccessToken(): Promise<boolean> {
   return refreshInFlight
 }
 
+function shouldSkipAuth(path: string, method = 'GET'): boolean {
+  const upperMethod = method.toUpperCase()
+  return (
+    path.startsWith('/auth/login/') ||
+    path.startsWith('/auth/register/') ||
+    path.startsWith('/auth/refresh/') ||
+    (upperMethod === 'GET' && path.startsWith('/public/'))
+  )
+}
+
 async function send(path: string, options: RequestInit = {}): Promise<Response> {
   const headers = new Headers(options.headers)
   const hasBody = options.body !== undefined && options.body !== null
   if (hasBody && !(options.body instanceof FormData) && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
-  const authEndpoint = path.startsWith('/auth/login/') || path.startsWith('/auth/register/') || path.startsWith('/auth/refresh/')
+  const skipAuth = shouldSkipAuth(path, options.method)
   const storedAccess = localStorage.getItem('ss_access') || ''
   if (storedAccess !== accessToken) accessToken = storedAccess
-  if (accessToken && !authEndpoint) headers.set('Authorization', `Bearer ${accessToken}`)
+  if (accessToken && !skipAuth) headers.set('Authorization', `Bearer ${accessToken}`)
   else headers.delete('Authorization')
-  try { return await fetch(`${API_BASE}${path}`, { ...options, headers }) }
-  catch { throw new Error(`Could not reach the API at ${API_BASE}. Check that Django is running and CORS allows this frontend origin.`) }
+  const base = requireApiBase()
+  try { return await fetch(`${base}${path}`, { ...options, headers }) }
+  catch { throw new Error(`Could not reach the API at ${base}. Check that Django is running and CORS allows this frontend origin.`) }
 }
 
 async function responseData<T>(response: Response): Promise<T> {
@@ -114,9 +137,9 @@ async function responseData<T>(response: Response): Promise<T> {
   return data as T
 }
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const authEndpoint = path.startsWith('/auth/login/') || path.startsWith('/auth/register/') || path.startsWith('/auth/refresh/')
+  const skipAuth = shouldSkipAuth(path, options.method)
   let response = await send(path, options)
-  if (response.status === 401 && !authEndpoint) {
+  if (response.status === 401 && !skipAuth) {
     const hasRefresh = Boolean(localStorage.getItem('ss_refresh') || refreshToken)
     if (hasRefresh && await refreshAccessToken()) response = await send(path, options)
     else if (!hasRefresh) expireSession()
