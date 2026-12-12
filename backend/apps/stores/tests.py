@@ -473,6 +473,73 @@ class ProductImportTests(APITestCase):
             denied=self.client.post(f'/api/stores/{self.store.id}/assets/',{'logo_image':denied_upload},format='multipart')
             self.assertEqual(denied.status_code,status.HTTP_404_NOT_FOUND)
 
+    def test_store_assets_use_cloudinary_urls_when_configured(self):
+        import os
+        import cloudinary
+
+        logo_bytes=BytesIO(); Image.new('RGB',(2,2),'green').save(logo_bytes,format='PNG')
+        banner_bytes=BytesIO(); Image.new('RGB',(4,2),'blue').save(banner_bytes,format='PNG')
+        self.store.is_published=True
+        self.store.save(update_fields=['is_published'])
+
+        storages_cfg={
+            'default':{'BACKEND':'cloudinary_storage.storage.MediaCloudinaryStorage'},
+            'staticfiles':{'BACKEND':'whitenoise.storage.CompressedManifestStaticFilesStorage'},
+        }
+        env_vars={
+            'CLOUDINARY_CLOUD_NAME':'demo-cloud',
+            'CLOUDINARY_API_KEY':'test-api-key',
+            'CLOUDINARY_API_SECRET':'test-api-secret',
+        }
+        prev_cfg=cloudinary.config()
+        try:
+            with patch.dict(os.environ, env_vars), override_settings(STORAGES=storages_cfg):
+                cloudinary.config(
+                    cloud_name='demo-cloud',
+                    api_key='test-api-key',
+                    api_secret='test-api-secret',
+                    secure=True,
+                )
+                with patch(
+                    'cloudinary.uploader.upload',
+                    side_effect=[
+                        {'public_id':'media/stores/logos/logo'},
+                        {'public_id':'media/stores/banners/banner'},
+                    ],
+                ) as mocked_upload:
+                    response=self.client.post(
+                        f'/api/stores/{self.store.id}/assets/',
+                        {
+                            'logo_image':SimpleUploadedFile('logo.png',logo_bytes.getvalue(),content_type='image/png'),
+                            'banner_image':SimpleUploadedFile('banner.png',banner_bytes.getvalue(),content_type='image/png'),
+                        },
+                        format='multipart',
+                    )
+                self.assertEqual(response.status_code,status.HTTP_200_OK)
+                self.assertEqual(mocked_upload.call_count,2)
+                self.assertTrue(response.data['logo_image'].startswith('https://res.cloudinary.com/demo-cloud/'))
+                self.assertTrue(response.data['banner_image'].startswith('https://res.cloudinary.com/demo-cloud/'))
+
+                public_res=self.client.get(f'/api/public/stores/{self.store.slug}/')
+                self.assertEqual(public_res.status_code,status.HTTP_200_OK)
+                self.assertTrue(public_res.data['logo_image'].startswith('https://res.cloudinary.com/demo-cloud/'))
+                self.assertTrue(public_res.data['banner_image'].startswith('https://res.cloudinary.com/demo-cloud/'))
+        finally:
+            cloudinary.config(
+                cloud_name=getattr(prev_cfg, 'cloud_name', None),
+                api_key=getattr(prev_cfg, 'api_key', None),
+                api_secret=getattr(prev_cfg, 'api_secret', None),
+                secure=getattr(prev_cfg, 'secure', True),
+            )
+
+    def test_store_assets_upload_error_returns_502_without_leaking_secrets(self):
+        image=BytesIO(); Image.new('RGB',(2,2),'green').save(image,format='PNG')
+        with patch.object(self.store._meta.get_field('logo_image').storage, 'save', side_effect=RuntimeError('secret-cloudinary-key')):
+            upload=SimpleUploadedFile('logo.png',image.getvalue(),content_type='image/png')
+            response=self.client.post(f'/api/stores/{self.store.id}/assets/',{'logo_image':upload},format='multipart')
+        self.assertEqual(response.status_code,status.HTTP_502_BAD_GATEWAY)
+        self.assertNotIn('secret-cloudinary-key',str(response.data))
+
 
 class CheckoutOrderTests(APITestCase):
     def setUp(self):

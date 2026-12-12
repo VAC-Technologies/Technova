@@ -26,7 +26,7 @@ npm run dev
 
 The configured MySQL database is the application database. `backend/db.sqlite3` is retained as the legacy source and available through the `sqlite_legacy` Django alias; it is not used as an automatic fallback if MySQL is unavailable. Existing SQLite records were copied into MySQL. A timestamped SQLite backup from before the schema migration remains beside the source file.
 
-In development, uploaded logo and banner files are served at `/media/` from `backend/media/` (ignored by Git). Production must use durable media storage and configure the web server or storage provider to serve those files; Django's development media route is disabled when `DEBUG=false`.
+In development, uploaded logo and banner files are served at `/media/` from `backend/media/` (ignored by Git). In production, set `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, and `CLOUDINARY_API_SECRET` (or `CLOUDINARY_URL`) so Django uses `MediaCloudinaryStorage` and uploaded logos/banners survive redeploys; Django's development media route is disabled when `DEBUG=false`.
 
 ## API summary
 

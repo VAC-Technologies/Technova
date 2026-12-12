@@ -69,7 +69,14 @@ def store_assets(request, pk):
         return Response({'detail': 'Upload a logo_image or banner_image file.'}, status=400)
     serializer = StoreAssetSerializer(store, data=request.data, partial=True)
     serializer.is_valid(raise_exception=True)
-    serializer.save()
+    try:
+        serializer.save()
+    except Exception as exc:
+        logger.warning('Store asset upload failed (%s).', type(exc).__name__)
+        return Response(
+            {'detail': 'Could not store uploaded image. Check media storage configuration and retry.'},
+            status=502,
+        )
     return Response(StoreSerializer(store, context={'request': request}).data)
 
 
