@@ -3,6 +3,8 @@ import json
 from django.db import IntegrityError, transaction
 from django.http import HttpResponse
 from openpyxl import Workbook
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import extend_schema
 from rest_framework import serializers
 from rest_framework.decorators import api_view, parser_classes
 from rest_framework.parsers import FormParser, MultiPartParser
@@ -18,6 +20,10 @@ class ProductImportWriteError(Exception):
         self.row = row
 
 
+@extend_schema(
+    request={'multipart/form-data': {'type': 'object', 'properties': {'file': {'type': 'string', 'format': 'binary'}, 'commit': {'type': 'boolean'}, 'column_mapping': {'type': 'string'}, 'create_missing_categories': {'type': 'boolean'}}}},
+    responses={200: OpenApiTypes.OBJECT, 207: OpenApiTypes.OBJECT, 400: OpenApiTypes.OBJECT, 404: OpenApiTypes.OBJECT, 409: OpenApiTypes.OBJECT},
+)
 @api_view(['POST'])
 @parser_classes([MultiPartParser, FormParser])
 def import_products(request, slug):
@@ -32,7 +38,8 @@ def import_products(request, slug):
 
     upload = request.FILES.get('file')
     if not upload:
-        return Response({'file': 'Upload a CSV or XLSX file.'}, status=400)
+        msg = 'Upload a CSV or XLSX file.'
+        return Response({'detail': msg, 'file': msg}, status=400)
 
     raw_mapping = request.data.get('column_mapping')
     explicit_mapping = None
@@ -118,6 +125,7 @@ def import_products(request, slug):
     }, status=200 if not errors else 207)
 
 
+@extend_schema(responses={(200, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'): OpenApiTypes.BINARY, 404: OpenApiTypes.OBJECT})
 @api_view(['GET'])
 def product_import_template(request, slug):
     store = Store.objects.filter(

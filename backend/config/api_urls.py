@@ -1,5 +1,8 @@
 
 from django.urls import path, include
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import OpenApiParameter, extend_schema
+from drf_spectacular.views import SpectacularAPIView, SpectacularSwaggerView
 from rest_framework.routers import DefaultRouter
 from rest_framework_simplejwt.views import (
     TokenObtainPairView,
@@ -89,6 +92,10 @@ class ThrottledTokenObtainPairView(TokenObtainPairView):
 
 
 
+@extend_schema(
+    request={'application/json': {'type': 'object', 'properties': {'refresh': {'type': 'string'}}, 'required': ['refresh']}},
+    responses={200: OpenApiTypes.OBJECT, 400: OpenApiTypes.OBJECT},
+)
 @api_view(['POST'])
 @permission_classes([AllowAny])
 def logout_view(request):
@@ -107,6 +114,10 @@ def logout_view(request):
         auth_logger.warning("Logout failed: invalid or blacklisted refresh token.")
         return Response({'detail': 'Token is invalid or already blacklisted.'}, status=400)
 
+@extend_schema(
+    parameters=[OpenApiParameter('slug', OpenApiTypes.STR, OpenApiParameter.QUERY, required=True)],
+    responses={200: OpenApiTypes.OBJECT, 400: OpenApiTypes.OBJECT},
+)
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def slug_availability(request):
@@ -117,6 +128,7 @@ def slug_availability(request):
     normalized = slugify(slug)
     return Response({'slug': normalized, 'available': bool(normalized) and not Store.objects.filter(slug=normalized).exists()})
 
+@extend_schema(responses={200: OpenApiTypes.OBJECT})
 @api_view(['GET'])
 def me(request):
     return Response({
@@ -126,6 +138,7 @@ def me(request):
     })
 
 
+@extend_schema(responses={200: OpenApiTypes.OBJECT, 503: OpenApiTypes.OBJECT})
 @api_view(['GET'])
 @authentication_classes([])
 @permission_classes([AllowAny])
@@ -144,6 +157,8 @@ router.register('stores', views.StoreViewSet, basename='store')
 
 
 urlpatterns = [
+    path('schema/', SpectacularAPIView.as_view(permission_classes=[AllowAny], authentication_classes=[]), name='schema'),
+    path('docs/', SpectacularSwaggerView.as_view(url_name='schema', permission_classes=[AllowAny], authentication_classes=[]), name='swagger-ui'),
     path('health/', health_check),
     path('auth/register/', RegisterView.as_view()),
     path('auth/login/', ThrottledTokenObtainPairView.as_view()),

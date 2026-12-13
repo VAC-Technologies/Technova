@@ -7,6 +7,8 @@ import uuid
 from decimal import Decimal, InvalidOperation
 
 import httpx
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import OpenApiParameter, extend_schema
 from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.db.models import F
@@ -17,6 +19,7 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 
+from config.pagination import paginated_or_list_response
 from .models import Order, OrderItem, OrderStatusHistory, Product, Store
 from .order_serializers import OrderReadSerializer
 from .views import store_for
@@ -140,6 +143,7 @@ def validate_checkout(request):
     return (normalized, items, idem, fingerprint), None
 
 
+@extend_schema(responses={200: OpenApiTypes.OBJECT, 404: OpenApiTypes.OBJECT, 503: OpenApiTypes.OBJECT})
 @api_view(['GET'])
 @authentication_classes([])
 @permission_classes([AllowAny])
@@ -165,6 +169,7 @@ def checkout_config(request, slug):
     })
 
 
+@extend_schema(request=OpenApiTypes.OBJECT, responses={200: OrderReadSerializer, 201: OrderReadSerializer, 400: OpenApiTypes.OBJECT, 404: OpenApiTypes.OBJECT, 409: OpenApiTypes.OBJECT})
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 @throttle_classes([ScopedRateThrottle])
@@ -251,6 +256,7 @@ if hasattr(checkout, 'cls'):
     checkout.cls.throttle_scope = 'checkout'
 
 
+@extend_schema(request=OpenApiTypes.OBJECT, responses={200: OpenApiTypes.OBJECT, 201: OpenApiTypes.OBJECT, 400: OpenApiTypes.OBJECT, 404: OpenApiTypes.OBJECT, 409: OpenApiTypes.OBJECT})
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def create_payment(request, order_number):
@@ -306,6 +312,7 @@ def create_payment(request, order_number):
         return Response({'detail': 'Order not found.'}, status=404)
 
 
+@extend_schema(request=OpenApiTypes.OBJECT, responses={200: OrderReadSerializer, 400: OpenApiTypes.OBJECT, 404: OpenApiTypes.OBJECT, 502: OpenApiTypes.OBJECT})
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def verify_payment(request, order_number):
@@ -357,6 +364,7 @@ def verify_payment(request, order_number):
         return Response({'detail': 'Order not found.'}, status=404)
 
 
+@extend_schema(request=OpenApiTypes.OBJECT, responses={200: OrderReadSerializer, 404: OpenApiTypes.OBJECT, 409: OpenApiTypes.OBJECT})
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def fail_payment(request, order_number):
@@ -378,13 +386,22 @@ def fail_payment(request, order_number):
         return Response({'detail': 'Order not found.'}, status=404)
 
 
+@extend_schema(
+    operation_id='customer_orders_list',
+    parameters=[
+        OpenApiParameter('page', OpenApiTypes.INT, OpenApiParameter.QUERY, required=False),
+        OpenApiParameter('page_size', OpenApiTypes.INT, OpenApiParameter.QUERY, required=False),
+    ],
+    responses={200: OrderReadSerializer(many=True)},
+)
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def customer_orders(request):
-    orders = Order.objects.filter(customer=request.user, is_demo=False).select_related('store').prefetch_related('items', 'status_history').order_by('-created_at')
-    return Response(OrderReadSerializer(orders, many=True).data)
+    orders = Order.objects.filter(customer=request.user, is_demo=False).select_related('store').prefetch_related('items', 'status_history').order_by('-created_at', '-pk')
+    return paginated_or_list_response(request, orders, OrderReadSerializer)
 
 
+@extend_schema(operation_id='customer_orders_detail', responses={200: OrderReadSerializer, 404: OpenApiTypes.OBJECT})
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def customer_order_detail(request, order_number):
@@ -395,6 +412,7 @@ def customer_order_detail(request, order_number):
     return Response(order_payload(order))
 
 
+@extend_schema(request=OpenApiTypes.OBJECT, responses={200: OrderReadSerializer, 404: OpenApiTypes.OBJECT, 409: OpenApiTypes.OBJECT})
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def cancel_customer_order(request, order_number):
@@ -417,16 +435,24 @@ def cancel_customer_order(request, order_number):
         return Response({'detail': 'Order not found.'}, status=404)
 
 
+@extend_schema(
+    parameters=[
+        OpenApiParameter('page', OpenApiTypes.INT, OpenApiParameter.QUERY, required=False),
+        OpenApiParameter('page_size', OpenApiTypes.INT, OpenApiParameter.QUERY, required=False),
+    ],
+    responses={200: OrderReadSerializer(many=True), 404: OpenApiTypes.OBJECT},
+)
 @api_view(['GET'])
 @permission_classes([IsAuthenticated])
 def store_orders(request, slug):
     store = store_for(request.user, slug)
     if not store:
         return Response({'detail': 'Store not found or access denied.'}, status=404)
-    orders = store.orders.filter(is_demo=False).prefetch_related('items', 'status_history').order_by('-created_at')
-    return Response(OrderReadSerializer(orders, many=True).data)
+    orders = store.orders.filter(is_demo=False).prefetch_related('items', 'status_history').order_by('-created_at', '-pk')
+    return paginated_or_list_response(request, orders, OrderReadSerializer)
 
 
+@extend_schema(request={'application/json': {'type': 'object', 'properties': {'status': {'type': 'string'}}, 'required': ['status']}}, responses={200: OrderReadSerializer, 400: OpenApiTypes.OBJECT, 404: OpenApiTypes.OBJECT, 409: OpenApiTypes.OBJECT})
 @api_view(['PATCH'])
 @permission_classes([IsAuthenticated])
 def update_order_status(request, slug, order_number):
@@ -435,7 +461,8 @@ def update_order_status(request, slug, order_number):
         return Response({'detail': 'Store not found or access denied.'}, status=404)
     new_status = request.data.get('status')
     if new_status not in Order.Status.values:
-        return Response({'status': 'Choose a valid order status.'}, status=400)
+        msg = 'Choose a valid order status.'
+        return Response({'detail': msg, 'status': msg}, status=400)
     try:
         with transaction.atomic():
             order = get_object_or_404(Order.objects.select_for_update().filter(store=store, is_demo=False), order_number=order_number)
@@ -458,6 +485,7 @@ def update_order_status(request, slug, order_number):
         return Response({'detail': 'Order not found.'}, status=404)
 
 
+@extend_schema(request=OpenApiTypes.OBJECT, responses={200: OrderReadSerializer, 400: OpenApiTypes.OBJECT, 404: OpenApiTypes.OBJECT, 409: OpenApiTypes.OBJECT})
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
 def collect_cod_payment(request, slug, order_number):
@@ -482,6 +510,7 @@ def collect_cod_payment(request, slug, order_number):
         return Response({'detail': 'Order not found.'}, status=404)
 
 
+@extend_schema(request=OpenApiTypes.OBJECT, responses={200: OpenApiTypes.OBJECT, 400: OpenApiTypes.OBJECT, 404: OpenApiTypes.OBJECT, 503: OpenApiTypes.OBJECT})
 @api_view(['POST'])
 @permission_classes([AllowAny])
 def razorpay_webhook(request):

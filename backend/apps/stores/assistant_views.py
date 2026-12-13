@@ -1,6 +1,8 @@
 import logging
 
 import httpx
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import extend_schema
 from rest_framework.decorators import api_view, throttle_classes
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
@@ -11,6 +13,10 @@ from .assistant_service import GroqAPIError, inventory_facts, answer_inventory_q
 logger = logging.getLogger(__name__)
 
 
+@extend_schema(
+    request={'application/json': {'type': 'object', 'properties': {'store_slug': {'type': 'string'}, 'question': {'type': 'string'}}, 'required': ['store_slug', 'question']}},
+    responses={200: OpenApiTypes.OBJECT, 400: OpenApiTypes.OBJECT, 404: OpenApiTypes.OBJECT, 429: OpenApiTypes.OBJECT, 503: OpenApiTypes.OBJECT},
+)
 @api_view(['POST'])
 @throttle_classes([ScopedRateThrottle])
 def ai_chat(request):

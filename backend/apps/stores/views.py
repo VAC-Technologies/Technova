@@ -9,10 +9,13 @@ from datetime import timedelta
 from django.utils.text import slugify
 
 from rest_framework import viewsets
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework.decorators import api_view, authentication_classes, permission_classes
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 
+from config.pagination import paginated_or_list_response
 from .models import Store, Membership, Category, Product, Order
 from .serializers import StoreSerializer, StoreAssetSerializer, CategorySerializer, ProductSerializer, PublicProductSerializer
 
@@ -33,6 +36,7 @@ def store_for(user, slug, write=False):
 
 class StoreViewSet(viewsets.ModelViewSet):
     serializer_class = StoreSerializer
+    lookup_value_regex = r'\d+'
 
     def get_queryset(self):
         return Store.objects.filter(
@@ -56,6 +60,7 @@ class StoreViewSet(viewsets.ModelViewSet):
         raise IntegrityError('Could not allocate a unique store URL slug.')
 
 
+@extend_schema(request=StoreAssetSerializer, responses={200: StoreSerializer, 400: OpenApiTypes.OBJECT, 404: OpenApiTypes.OBJECT})
 @api_view(['PATCH', 'POST'])
 def store_assets(request, pk):
     store = Store.objects.filter(
@@ -80,6 +85,15 @@ def store_assets(request, pk):
     return Response(StoreSerializer(store, context={'request': request}).data)
 
 
+@extend_schema(
+    methods=['GET'],
+    parameters=[
+        OpenApiParameter('page', OpenApiTypes.INT, OpenApiParameter.QUERY, required=False),
+        OpenApiParameter('page_size', OpenApiTypes.INT, OpenApiParameter.QUERY, required=False),
+    ],
+    responses={200: CategorySerializer(many=True), 404: OpenApiTypes.OBJECT},
+)
+@extend_schema(methods=['POST'], request=CategorySerializer, responses={201: CategorySerializer, 400: OpenApiTypes.OBJECT, 404: OpenApiTypes.OBJECT})
 @api_view(['GET', 'POST'])
 def categories(request, slug):
     store = store_for(
@@ -95,22 +109,27 @@ def categories(request, slug):
         )
 
     if request.method == 'GET':
-        data = CategorySerializer(
-            store.categories.all(),
-            many=True
-        ).data
-        return Response(data)
+        return paginated_or_list_response(
+            request,
+            store.categories.order_by('pk'),
+            CategorySerializer,
+        )
 
     serializer = CategorySerializer(data=request.data, context={'store': store})
     serializer.is_valid(raise_exception=True)
     try:
         serializer.save(store=store)
     except IntegrityError:
-        return Response({'name': 'A category with this name already exists in this store.'}, status=400)
+        msg = 'A category with this name already exists in this store.'
+        return Response({'detail': msg, 'name': msg}, status=400)
 
     return Response(serializer.data, status=201)
 
 
+@extend_schema(
+    request={'application/json': {'type': 'object', 'properties': {'categories': {'type': 'array', 'items': {'type': 'object', 'properties': {'name': {'type': 'string'}}}}}}},
+    responses={201: OpenApiTypes.OBJECT, 400: OpenApiTypes.OBJECT, 404: OpenApiTypes.OBJECT},
+)
 @api_view(['POST'])
 def bulk_categories(request, slug):
     """Create multiple categories for a store in one request."""
@@ -125,24 +144,21 @@ def bulk_categories(request, slug):
     items = request.data.get('categories')
 
     if not isinstance(items, list) or not items:
-        return Response(
-            {
-                'categories': [
-                    'Provide a non-empty list of categories.'
-                ]
-            },
-            status=400
-        )
+        msg = 'Provide a non-empty list of categories.'
+        return Response({'detail': msg, 'categories': [msg]}, status=400)
 
     # Validate every category before writing anything.
     names = [str(item.get('name', '')).strip().casefold() for item in items if isinstance(item, dict)]
     if len(names) != len(items):
-        return Response({'categories': 'Each category must be an object with a name.'}, status=400)
+        msg = 'Each category must be an object with a name.'
+        return Response({'detail': msg, 'categories': msg}, status=400)
     if len(names) != len(set(names)):
-        return Response({'categories': 'Category names must be unique within the request.'}, status=400)
+        msg = 'Category names must be unique within the request.'
+        return Response({'detail': msg, 'categories': msg}, status=400)
     existing = {name.casefold() for name in store.categories.values_list('name', flat=True)}
     if any(name in existing for name in names):
-        return Response({'categories': 'One or more categories already exist in this store.'}, status=400)
+        msg = 'One or more categories already exist in this store.'
+        return Response({'detail': msg, 'categories': msg}, status=400)
     serializer = CategorySerializer(data=items, many=True, context={'store': store})
     serializer.is_valid(raise_exception=True)
 
@@ -150,7 +166,8 @@ def bulk_categories(request, slug):
         with transaction.atomic():
             created = serializer.save(store=store)
     except IntegrityError:
-        return Response({'categories': 'A category with this name already exists in this store.'}, status=400)
+        msg = 'A category with this name already exists in this store.'
+        return Response({'detail': msg, 'categories': msg}, status=400)
 
     return Response(
         {
@@ -164,6 +181,16 @@ def bulk_categories(request, slug):
     )
 
 
+@extend_schema(
+    methods=['GET'],
+    operation_id='store_products_list',
+    parameters=[
+        OpenApiParameter('page', OpenApiTypes.INT, OpenApiParameter.QUERY, required=False),
+        OpenApiParameter('page_size', OpenApiTypes.INT, OpenApiParameter.QUERY, required=False),
+    ],
+    responses={200: ProductSerializer(many=True), 404: OpenApiTypes.OBJECT},
+)
+@extend_schema(methods=['POST'], request=ProductSerializer, responses={201: ProductSerializer, 400: OpenApiTypes.OBJECT, 404: OpenApiTypes.OBJECT})
 @api_view(['GET', 'POST'])
 def products(request, slug):
     store = store_for(
@@ -179,12 +206,12 @@ def products(request, slug):
         )
 
     if request.method == 'GET':
-        data = ProductSerializer(
-            store.products.all(),
-            many=True,
-            context={'store': store}
-        ).data
-        return Response(data)
+        return paginated_or_list_response(
+            request,
+            store.products.order_by('pk'),
+            ProductSerializer,
+            context={'store': store},
+        )
 
     serializer = ProductSerializer(
         data=request.data,
@@ -194,11 +221,15 @@ def products(request, slug):
     try:
         serializer.save(store=store)
     except IntegrityError:
-        return Response({'sku': 'A product with this SKU already exists in this store.'}, status=400)
+        msg = 'A product with this SKU already exists in this store.'
+        return Response({'detail': msg, 'sku': msg}, status=400)
 
     return Response(serializer.data, status=201)
 
 
+@extend_schema(methods=['GET'], operation_id='store_products_detail', responses={200: ProductSerializer, 404: OpenApiTypes.OBJECT})
+@extend_schema(methods=['PATCH'], request=ProductSerializer, responses={200: ProductSerializer, 400: OpenApiTypes.OBJECT, 404: OpenApiTypes.OBJECT})
+@extend_schema(methods=['DELETE'], responses={204: None, 404: OpenApiTypes.OBJECT, 409: OpenApiTypes.OBJECT})
 @api_view(['GET', 'PATCH', 'DELETE'])
 def product_detail(request, slug, pk):
     store = store_for(
@@ -254,11 +285,14 @@ def product_detail(request, slug, pk):
     try:
         serializer.save()
     except IntegrityError:
-        return Response({'sku': 'A product with this SKU already exists in this store.'}, status=400)
+        msg = 'A product with this SKU already exists in this store.'
+        return Response({'detail': msg, 'sku': msg}, status=400)
 
     return Response(serializer.data)
 
 
+@extend_schema(methods=['GET'], responses={200: OpenApiTypes.OBJECT, 404: OpenApiTypes.OBJECT})
+@extend_schema(methods=['PATCH'], request=OpenApiTypes.OBJECT, responses={200: OpenApiTypes.OBJECT, 400: OpenApiTypes.OBJECT, 404: OpenApiTypes.OBJECT})
 @api_view(['GET', 'PATCH'])
 def theme(request, slug):
     store = store_for(
@@ -307,6 +341,7 @@ def theme(request, slug):
     })
 
 
+@extend_schema(request=OpenApiTypes.OBJECT, responses={200: OpenApiTypes.OBJECT, 404: OpenApiTypes.OBJECT})
 @api_view(['POST'])
 def publish(request, slug):
     store = store_for(request.user, slug, write=True)
@@ -327,6 +362,7 @@ def publish(request, slug):
     })
 
 
+@extend_schema(responses={200: OpenApiTypes.OBJECT, 404: OpenApiTypes.OBJECT})
 @api_view(['GET'])
 def analytics(request, slug):
     store = store_for(request.user, slug)
@@ -359,6 +395,7 @@ def analytics(request, slug):
     })
 
 
+@extend_schema(responses={200: OpenApiTypes.OBJECT, 404: OpenApiTypes.OBJECT})
 @api_view(['GET'])
 @authentication_classes([])
 @permission_classes([AllowAny])
@@ -397,6 +434,7 @@ def public_store(request, slug):
     })
 
 
+@extend_schema(responses={200: PublicProductSerializer, 404: OpenApiTypes.OBJECT})
 @api_view(['GET'])
 @authentication_classes([])
 @permission_classes([AllowAny])

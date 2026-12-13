@@ -1504,3 +1504,75 @@ class RazorpayWebhookTests(APITestCase):
             self.order.refresh_from_db()
             self.assertEqual(self.order.payment_status, Order.PaymentStatus.PAID)
             self.assertEqual(self.order.status, Order.Status.CONFIRMED)
+
+
+class RestApiAndOpenAPITests(APITestCase):
+    def setUp(self):
+        cache.clear()
+        user_model = get_user_model()
+        self.user = user_model.objects.create_user(
+            username='restowner', email='restowner@example.com', password='Password123!'
+        )
+        self.client.force_authenticate(user=self.user)
+        self.store = Store.objects.create(owner=self.user, name='REST Shop')
+        Membership.objects.create(store=self.store, user=self.user, role='owner')
+        self.category = Category.objects.create(store=self.store, name='Snacks')
+        for idx in range(1, 5):
+            Product.objects.create(
+                store=self.store,
+                category=self.category,
+                name=f'Item {idx}',
+                sku=f'SKU-{idx}',
+                price='10.00',
+                stock=idx,
+            )
+
+    def test_optional_pagination_preserves_array_default_and_paginates_on_query(self):
+        unpaginated = self.client.get(f'/api/stores/{self.store.slug}/products/')
+        self.assertEqual(unpaginated.status_code, status.HTTP_200_OK)
+        self.assertIsInstance(unpaginated.data, list)
+        self.assertEqual(len(unpaginated.data), 4)
+
+        page1 = self.client.get(f'/api/stores/{self.store.slug}/products/?page=1&page_size=2')
+        self.assertEqual(page1.status_code, status.HTTP_200_OK)
+        self.assertEqual(page1.data['count'], 4)
+        self.assertEqual(len(page1.data['results']), 2)
+        self.assertIsNotNone(page1.data['next'])
+
+        page2 = self.client.get(f'/api/stores/{self.store.slug}/products/?page=2&page_size=2')
+        self.assertEqual(page2.status_code, status.HTTP_200_OK)
+        self.assertEqual(len(page2.data['results']), 2)
+
+        bad_size = self.client.get(f'/api/stores/{self.store.slug}/products/?page_size=0')
+        self.assertEqual(bad_size.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('detail', bad_size.data)
+        self.assertEqual(bad_size.data['status_code'], 400)
+
+    def test_error_responses_include_consistent_detail_and_status_code(self):
+        anon = self.client_class()
+        unauth = anon.get('/api/stores/')
+        self.assertEqual(unauth.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertIn('detail', unauth.data)
+        self.assertEqual(unauth.data['status_code'], 401)
+
+        invalid_product = self.client.post(
+            f'/api/stores/{self.store.slug}/products/',
+            {'name': 'Freebie', 'price': '-5.00', 'stock': 1},
+            format='json',
+        )
+        self.assertEqual(invalid_product.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('detail', invalid_product.data)
+        self.assertIn('price', invalid_product.data)
+        self.assertEqual(invalid_product.data['status_code'], 400)
+
+    def test_openapi_schema_and_swagger_docs_are_publicly_served(self):
+        anon = self.client_class()
+        schema_res = anon.get('/api/schema/?format=json')
+        self.assertEqual(schema_res.status_code, status.HTTP_200_OK)
+        schema_json = json.loads(schema_res.content.decode('utf-8'))
+        self.assertIn('openapi', schema_json)
+        self.assertIn('/api/stores/', schema_json['paths'])
+
+        docs_res = anon.get('/api/docs/')
+        self.assertEqual(docs_res.status_code, status.HTTP_200_OK)
+        self.assertIn(b'swagger', docs_res.content.lower())
