@@ -1793,3 +1793,113 @@ class PublicStoreCachingTests(APITestCase):
 
         mem_cfg = build_caches('')
         self.assertEqual(mem_cfg['default']['BACKEND'], 'django.core.cache.backends.locmem.LocMemCache')
+
+
+class StatelessAndProxySecurityTests(APITestCase):
+    def setUp(self):
+        cache.clear()
+
+    def test_fake_x_forwarded_for_cannot_bypass_rate_limit_direct_or_behind_proxy(self):
+        # 1. Untrusted/direct peer: fake X-Forwarded-For must be completely ignored
+        with override_settings(TRUSTED_PROXY_CIDRS=[], TRUSTED_PROXY_COUNT=1):
+            for idx in range(10):
+                res = self.client.post(
+                    '/api/auth/login/',
+                    {'email': 'nobody@example.com', 'password': 'wrong'},
+                    format='json',
+                    REMOTE_ADDR='203.0.113.40',
+                    HTTP_X_FORWARDED_FOR=f'10.0.0.{idx + 1}',
+                )
+                self.assertIn(res.status_code, (status.HTTP_400_BAD_REQUEST, status.HTTP_401_UNAUTHORIZED))
+            throttled = self.client.post(
+                '/api/auth/login/',
+                {'email': 'nobody@example.com', 'password': 'wrong'},
+                format='json',
+                REMOTE_ADDR='203.0.113.40',
+                HTTP_X_FORWARDED_FOR='9.9.9.9',
+            )
+            self.assertEqual(throttled.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+
+        cache.clear()
+
+        # 2. Behind trusted Nginx proxy: spoofed leftmost X-Forwarded-For values are ignored;
+        # Nginx appends real client IP to the right end of X-Forwarded-For.
+        with override_settings(TRUSTED_PROXY_CIDRS=['172.18.0.0/16'], TRUSTED_PROXY_COUNT=1):
+            for idx in range(10):
+                res = self.client.post(
+                    '/api/auth/login/',
+                    {'email': 'nobody@example.com', 'password': 'wrong'},
+                    format='json',
+                    REMOTE_ADDR='172.18.0.5',
+                    HTTP_X_FORWARDED_FOR=f'1.1.1.{idx + 1}, 198.51.100.77',
+                )
+                self.assertIn(res.status_code, (status.HTTP_400_BAD_REQUEST, status.HTTP_401_UNAUTHORIZED))
+            throttled_proxy = self.client.post(
+                '/api/auth/login/',
+                {'email': 'nobody@example.com', 'password': 'wrong'},
+                format='json',
+                REMOTE_ADDR='172.18.0.5',
+                HTTP_X_FORWARDED_FOR='8.8.8.8, 198.51.100.77',
+            )
+            self.assertEqual(throttled_proxy.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+
+            # A genuinely different client IP behind the proxy is not blocked
+            other_client = self.client.post(
+                '/api/auth/login/',
+                {'email': 'nobody@example.com', 'password': 'wrong'},
+                format='json',
+                REMOTE_ADDR='172.18.0.5',
+                HTTP_X_FORWARDED_FOR='198.51.100.88',
+            )
+            self.assertIn(other_client.status_code, (status.HTTP_400_BAD_REQUEST, status.HTTP_401_UNAUTHORIZED))
+
+    def test_shared_cache_rate_limit_across_replica_throttle_instances(self):
+        from rest_framework.test import APIRequestFactory
+        from rest_framework.views import APIView
+        from config.throttling import TrustedProxyScopedRateThrottle
+
+        factory = APIRequestFactory()
+        dummy_view = APIView()
+        dummy_view.throttle_scope = 'auth_register'  # 5/min
+
+        with override_settings(TRUSTED_PROXY_CIDRS=[]):
+            for i in range(5):
+                req = dummy_view.initialize_request(factory.post('/api/auth/register/', REMOTE_ADDR='198.51.100.99'))
+                throttle = TrustedProxyScopedRateThrottle()
+                self.assertTrue(throttle.allow_request(req, dummy_view), f'Request {i + 1} should pass')
+            req6 = dummy_view.initialize_request(factory.post('/api/auth/register/', REMOTE_ADDR='198.51.100.99'))
+            replica_two_throttle = TrustedProxyScopedRateThrottle()
+            self.assertFalse(replica_two_throttle.allow_request(req6, dummy_view))
+
+    def test_production_https_security_settings_unchanged_and_local_http_demo_explicit(self):
+        from config.settings import build_security_settings
+
+        prod = build_security_settings(debug=False, is_testing=False)
+        self.assertTrue(prod['SECURE_SSL_REDIRECT'])
+        self.assertEqual(prod['SECURE_HSTS_SECONDS'], 31536000)
+        self.assertTrue(prod['SESSION_COOKIE_SECURE'])
+        self.assertTrue(prod['CSRF_COOKIE_SECURE'])
+        self.assertEqual(prod['SECURE_PROXY_SSL_HEADER'], ('HTTP_X_FORWARDED_PROTO', 'https'))
+
+        render_guard = build_security_settings(
+            debug=False,
+            is_testing=False,
+            allow_insecure_http_demo=True,
+            render_hostname='technova-api.onrender.com',
+        )
+        self.assertTrue(render_guard['SECURE_SSL_REDIRECT'])
+
+        local_demo = build_security_settings(
+            debug=False,
+            is_testing=False,
+            allow_insecure_http_demo=True,
+            render_hostname='',
+        )
+        self.assertFalse(local_demo['SECURE_SSL_REDIRECT'])
+        self.assertEqual(local_demo['SECURE_HSTS_SECONDS'], 0)
+
+    def test_replica_id_response_header_emitted(self):
+        with override_settings(REPLICA_ID='django-replica-2'):
+            res = self.client.get('/api/health/')
+        self.assertEqual(res.status_code, status.HTTP_200_OK)
+        self.assertEqual(res.headers.get('X-Replica-Id'), 'django-replica-2')

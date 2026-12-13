@@ -17,7 +17,7 @@ from rest_framework import serializers
 from rest_framework.exceptions import ValidationError as DRFValidationError
 from rest_framework.generics import CreateAPIView
 from rest_framework.permissions import AllowAny, IsAuthenticated
-from rest_framework.throttling import ScopedRateThrottle
+from config.throttling import TrustedProxyScopedRateThrottle
 import logging
 from django.db import OperationalError, ProgrammingError, connections
 from rest_framework_simplejwt.tokens import RefreshToken, TokenError
@@ -65,7 +65,7 @@ class RegisterSerializer(serializers.ModelSerializer):
 class RegisterView(CreateAPIView):
     serializer_class = RegisterSerializer
     permission_classes = [AllowAny]
-    throttle_classes = [ScopedRateThrottle]
+    throttle_classes = [TrustedProxyScopedRateThrottle]
     throttle_scope = 'auth_register'
 
     def perform_create(self, serializer):
@@ -74,7 +74,7 @@ class RegisterView(CreateAPIView):
 
 
 class ThrottledTokenObtainPairView(TokenObtainPairView):
-    throttle_classes = [ScopedRateThrottle]
+    throttle_classes = [TrustedProxyScopedRateThrottle]
     throttle_scope = 'auth_login'
 
     def post(self, request, *args, **kwargs):

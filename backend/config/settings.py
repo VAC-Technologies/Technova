@@ -63,6 +63,7 @@ INSTALLED_APPS = [
 ]
 
 MIDDLEWARE = [
+    'config.middleware.ReplicaHeaderMiddleware',
     'django.middleware.security.SecurityMiddleware',
     'whitenoise.middleware.WhiteNoiseMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
@@ -101,7 +102,7 @@ REST_FRAMEWORK = {
     'PAGE_SIZE': 25,
     'DEFAULT_SCHEMA_CLASS': 'drf_spectacular.openapi.AutoSchema',
     'EXCEPTION_HANDLER': 'config.api_exceptions.api_exception_handler',
-    'DEFAULT_THROTTLE_CLASSES': ('rest_framework.throttling.ScopedRateThrottle',),
+    'DEFAULT_THROTTLE_CLASSES': ('config.throttling.TrustedProxyScopedRateThrottle',),
     'DEFAULT_THROTTLE_RATES': {
         'ai_chat': '10/min',
         'auth_login': '10/min',
@@ -333,23 +334,58 @@ RAZORPAY_MODE = os.getenv('RAZORPAY_MODE', 'test').lower()
 RAZORPAY_WEBHOOK_SECRET = os.getenv('RAZORPAY_WEBHOOK_SECRET', '')
 ORDER_CURRENCY = os.getenv('ORDER_CURRENCY', 'INR').upper()
 ORDER_DELIVERY_CHARGE = os.getenv('ORDER_DELIVERY_CHARGE', '0.00')
+REPLICA_ID = os.getenv('REPLICA_ID', '').strip()
+TRUSTED_PROXY_CIDRS = [cidr.strip() for cidr in os.getenv('TRUSTED_PROXY_CIDRS', '').split(',') if cidr.strip()]
+TRUSTED_PROXY_COUNT = max(1, int(os.getenv('TRUSTED_PROXY_COUNT', '1')))
+ALLOW_INSECURE_HTTP_DEMO = os.getenv('ALLOW_INSECURE_HTTP_DEMO', 'false').lower() == 'true'
 
 
 # ---------------------------------------------------------------------------
 # HTTPS / Reverse Proxy / Security Headers
 # ---------------------------------------------------------------------------
-if not DEBUG and not _is_testing:
-    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
-    SECURE_SSL_REDIRECT = True
-    SECURE_REDIRECT_EXEMPT = [r'^api/health/?$']
-    SECURE_HSTS_SECONDS = 31536000
-    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
-    SECURE_HSTS_PRELOAD = True
-    SESSION_COOKIE_SECURE = True
-    CSRF_COOKIE_SECURE = True
-    SECURE_BROWSER_XSS_FILTER = True
-    SECURE_CONTENT_TYPE_NOSNIFF = True
-    X_FRAME_OPTIONS = 'DENY'
+def build_security_settings(
+    debug: bool,
+    is_testing: bool,
+    *,
+    allow_insecure_http_demo: bool = False,
+    render_hostname: str = '',
+) -> dict:
+    """Return Django security header & HTTPS settings; never weakens Render/production."""
+    if debug or is_testing:
+        return {}
+    if allow_insecure_http_demo and not render_hostname:
+        return {
+            'SECURE_SSL_REDIRECT': False,
+            'SECURE_HSTS_SECONDS': 0,
+            'SESSION_COOKIE_SECURE': False,
+            'CSRF_COOKIE_SECURE': False,
+            'SECURE_BROWSER_XSS_FILTER': True,
+            'SECURE_CONTENT_TYPE_NOSNIFF': True,
+            'X_FRAME_OPTIONS': 'DENY',
+        }
+    return {
+        'SECURE_PROXY_SSL_HEADER': ('HTTP_X_FORWARDED_PROTO', 'https'),
+        'SECURE_SSL_REDIRECT': True,
+        'SECURE_REDIRECT_EXEMPT': [r'^api/health/?$'],
+        'SECURE_HSTS_SECONDS': 31536000,
+        'SECURE_HSTS_INCLUDE_SUBDOMAINS': True,
+        'SECURE_HSTS_PRELOAD': True,
+        'SESSION_COOKIE_SECURE': True,
+        'CSRF_COOKIE_SECURE': True,
+        'SECURE_BROWSER_XSS_FILTER': True,
+        'SECURE_CONTENT_TYPE_NOSNIFF': True,
+        'X_FRAME_OPTIONS': 'DENY',
+    }
+
+
+globals().update(
+    build_security_settings(
+        DEBUG,
+        _is_testing,
+        allow_insecure_http_demo=ALLOW_INSECURE_HTTP_DEMO,
+        render_hostname=_render_hostname,
+    )
+)
 
 
 # ---------------------------------------------------------------------------

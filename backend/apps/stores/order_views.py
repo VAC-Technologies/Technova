@@ -17,7 +17,7 @@ from rest_framework import status
 from rest_framework.decorators import api_view, authentication_classes, permission_classes, throttle_classes
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
-from rest_framework.throttling import ScopedRateThrottle
+from config.throttling import TrustedProxyScopedRateThrottle
 
 from config.pagination import paginated_or_list_response
 from .cache_utils import invalidate_store_cache
@@ -173,7 +173,7 @@ def checkout_config(request, slug):
 @extend_schema(request=OpenApiTypes.OBJECT, responses={200: OrderReadSerializer, 201: OrderReadSerializer, 400: OpenApiTypes.OBJECT, 404: OpenApiTypes.OBJECT, 409: OpenApiTypes.OBJECT})
 @api_view(['POST'])
 @permission_classes([IsAuthenticated])
-@throttle_classes([ScopedRateThrottle])
+@throttle_classes([TrustedProxyScopedRateThrottle])
 def checkout(request, slug):
     store = Store.objects.filter(slug=slug, is_published=True).first()
     if not store:

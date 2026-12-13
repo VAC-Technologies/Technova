@@ -5,7 +5,7 @@ from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import extend_schema
 from rest_framework.decorators import api_view, throttle_classes
 from rest_framework.response import Response
-from rest_framework.throttling import ScopedRateThrottle
+from config.throttling import TrustedProxyScopedRateThrottle
 from django.conf import settings
 from .models import Store
 from .assistant_service import GroqAPIError, inventory_facts, answer_inventory_question
@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
     responses={200: OpenApiTypes.OBJECT, 400: OpenApiTypes.OBJECT, 404: OpenApiTypes.OBJECT, 429: OpenApiTypes.OBJECT, 503: OpenApiTypes.OBJECT},
 )
 @api_view(['POST'])
-@throttle_classes([ScopedRateThrottle])
+@throttle_classes([TrustedProxyScopedRateThrottle])
 def ai_chat(request):
     question = request.data.get('question')
     slug = request.data.get('store_slug')
