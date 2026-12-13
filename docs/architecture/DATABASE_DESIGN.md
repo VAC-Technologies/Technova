@@ -209,7 +209,7 @@ erDiagram
 | `low_stock_threshold`| `INT UNSIGNED`| Default 5 | Restock notification threshold |
 | `is_active` | `BOOLEAN` | Default True | Product active in catalog |
 | *Constraint* | `UNIQUE` | `(store_id, sku)` | SKU uniqueness within store |
-| *Indexes* | `INDEX` | `(store_id, is_active)`, `(store_id, stock)` | Fast storefront & low-stock filtering |
+| *Indexes* | `INDEX` | `(store_id, is_active)`, `(store_id, stock)`, `(store_id, is_demo, is_active)` | Fast active catalog, low-stock threshold, and public storefront filtering |
 
 ### 4.5 `stores_order` (Fulfillment & Financials)
 | Column | Type | Constraints | Description |
@@ -226,6 +226,18 @@ erDiagram
 | `stock_reserved` | `BOOLEAN` | Default False | Inventory deduction indicator |
 | `razorpay_order_id`| `VARCHAR(80)`| Unique, Nullable, Indexed | Provider order reference |
 | `razorpay_payment_id`| `VARCHAR(80)`| Unique, Nullable, Indexed | Provider payment transaction reference |
+| *Indexes* | `INDEX` | `(store_id, is_demo, created_at DESC)`, `(store_id, is_demo, status)`, `(customer_id, is_demo, created_at DESC)` | Store order history, analytics windows, pending-order counts, and customer order lookup |
+
+### 4.7 Index Audit Against Real Queries
+
+| Table | Index / Constraint | Serves Real Query / Rationale |
+|---|---|---|
+| `accounts_user` | `email` (`UNIQUE`), `username` (FK/unique) | JWT email login and registration |
+| `stores_store` | `slug` (`UNIQUE`), `owner_id` (FK) | Public `/store/{slug}` lookup & ownership; no extra composite added (already unique) |
+| `stores_membership` | `UNIQUE (store_id, user_id)`, `user_id` (FK) | `store_for` RBAC & `StoreViewSet` membership list |
+| `stores_category` | `UNIQUE (store_id, name)` | Category uniqueness per store |
+| `stores_product` | `UNIQUE (store_id, sku)`, `(store_id, is_active)`, `(store_id, stock)`, `(store_id, is_demo, is_active)` | Storefront (`is_active=True, is_demo=False`), analytics & AI facts (`is_demo=False`) |
+| `stores_order` | `order_number` (`UNIQUE`), `idempotency_key` (`UNIQUE`), `razorpay_*` (`UNIQUE`), `(store_id, is_demo, created_at DESC)`, `(store_id, is_demo, status)`, `(customer_id, is_demo, created_at DESC)` | Store orders list, 30-day analytics revenue & pending count, and `/orders/my/` |
 
 ### 4.6 `stores_orderitem` (Historical Order Line Items)
 | Column | Type | Constraints | Description |

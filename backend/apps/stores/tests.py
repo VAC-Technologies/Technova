@@ -1576,3 +1576,21 @@ class RestApiAndOpenAPITests(APITestCase):
         docs_res = anon.get('/api/docs/')
         self.assertEqual(docs_res.status_code, status.HTTP_200_OK)
         self.assertIn(b'swagger', docs_res.content.lower())
+
+
+class DataModelIndexTests(APITestCase):
+    def test_expected_composite_indexes_exist_in_database_and_models(self):
+        from django.db import connection
+
+        with connection.cursor() as cursor:
+            product_constraints = connection.introspection.get_constraints(cursor, Product._meta.db_table)
+            order_constraints = connection.introspection.get_constraints(cursor, Order._meta.db_table)
+
+        self.assertIn('prod_store_demo_active_idx', product_constraints)
+        self.assertIn('ord_store_demo_created_idx', order_constraints)
+        self.assertIn('ord_store_demo_status_idx', order_constraints)
+        self.assertIn('ord_cust_demo_created_idx', order_constraints)
+        store_unique_names = [
+            f.name for f in Store._meta.fields if getattr(f, 'unique', False)
+        ]
+        self.assertIn('slug', store_unique_names)

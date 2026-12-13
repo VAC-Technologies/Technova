@@ -68,7 +68,11 @@ class Product(models.Model):
     updated_at=models.DateTimeField(auto_now=True)
     class Meta:
         constraints=[models.UniqueConstraint(fields=['store','sku'],name='unique_store_sku')]
-        indexes=[models.Index(fields=['store','is_active']),models.Index(fields=['store','stock'])]
+        indexes=[
+            models.Index(fields=['store','is_active']),
+            models.Index(fields=['store','stock']),
+            models.Index(fields=['store','is_demo','is_active'], name='prod_store_demo_active_idx'),
+        ]
 
 class Order(models.Model):
     class Status(models.TextChoices):
@@ -99,6 +103,13 @@ class Order(models.Model):
     is_demo=models.BooleanField(default=False)
     created_at=models.DateTimeField(auto_now_add=True)
     updated_at=models.DateTimeField(auto_now=True)
+
+    class Meta:
+        indexes=[
+            models.Index(fields=['store','is_demo','-created_at'], name='ord_store_demo_created_idx'),
+            models.Index(fields=['store','is_demo','status'], name='ord_store_demo_status_idx'),
+            models.Index(fields=['customer','is_demo','-created_at'], name='ord_cust_demo_created_idx'),
+        ]
 
 
 class OrderStatusHistory(models.Model):
