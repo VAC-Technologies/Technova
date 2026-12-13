@@ -20,6 +20,7 @@ from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 
 from config.pagination import paginated_or_list_response
+from .cache_utils import invalidate_store_cache
 from .models import Order, OrderItem, OrderStatusHistory, Product, Store
 from .order_serializers import OrderReadSerializer
 from .views import store_for
@@ -244,6 +245,7 @@ def checkout(request, slug):
                 order=order, from_status='', to_status=Order.Status.PLACED,
                 changed_by=request.user, note='Order placed',
             )
+            invalidate_store_cache(store.slug)
     except IntegrityError:
         existing = Order.objects.filter(idempotency_key=idem).first()
         if existing and existing.customer_id == request.user.id and existing.request_fingerprint == fingerprint:
@@ -381,6 +383,7 @@ def fail_payment(request, order_number):
             order.razorpay_order_id = None
             order.payment_status = Order.PaymentStatus.FAILED
             order.save(update_fields=['stock_reserved', 'razorpay_order_id', 'payment_status', 'updated_at'])
+            invalidate_store_cache(order.store.slug)
             return Response(order_payload(order), status=200)
     except Order.DoesNotExist:
         return Response({'detail': 'Order not found.'}, status=404)
@@ -430,6 +433,7 @@ def cancel_customer_order(request, order_number):
             release_stock(order)
             order.save(update_fields=['status', 'payment_status', 'stock_reserved', 'updated_at'])
             OrderStatusHistory.objects.create(order=order, from_status=old, to_status=order.status, changed_by=request.user, note='Cancelled by customer')
+            invalidate_store_cache(order.store.slug)
             return Response(order_payload(order))
     except Order.DoesNotExist:
         return Response({'detail': 'Order not found.'}, status=404)
@@ -476,6 +480,7 @@ def update_order_status(request, slug, order_number):
                 release_stock(order)
                 if order.payment_status == Order.PaymentStatus.PENDING:
                     order.payment_status = Order.PaymentStatus.CANCELLED
+                invalidate_store_cache(store.slug)
             old = order.status
             order.status = new_status
             order.save(update_fields=['status', 'payment_status', 'stock_reserved', 'updated_at'])

@@ -1,4 +1,6 @@
 
+from django.conf import settings as django_settings
+from django.core.cache import cache
 from django.db import IntegrityError, transaction
 import logging
 from django.db.models import Sum, F, Q, ProtectedError
@@ -16,6 +18,7 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 
 from config.pagination import paginated_or_list_response
+from .cache_utils import invalidate_store_cache, public_product_cache_key, public_store_cache_key
 from .models import Store, Membership, Category, Product, Order
 from .serializers import StoreSerializer, StoreAssetSerializer, CategorySerializer, ProductSerializer, PublicProductSerializer
 
@@ -341,8 +344,9 @@ def theme(request, slug):
     })
 
 
-@extend_schema(request=OpenApiTypes.OBJECT, responses={200: OpenApiTypes.OBJECT, 404: OpenApiTypes.OBJECT})
-@api_view(['POST'])
+@extend_schema(methods=['POST'], request=OpenApiTypes.OBJECT, responses={200: OpenApiTypes.OBJECT, 400: OpenApiTypes.OBJECT, 404: OpenApiTypes.OBJECT})
+@extend_schema(methods=['DELETE'], responses={200: OpenApiTypes.OBJECT, 404: OpenApiTypes.OBJECT})
+@api_view(['POST', 'DELETE'])
 def publish(request, slug):
     store = store_for(request.user, slug, write=True)
 
@@ -352,13 +356,24 @@ def publish(request, slug):
             status=404
         )
 
-    store.is_published = True
-    store.save(update_fields=['is_published'])
+    if request.method == 'DELETE':
+        target_published = False
+    elif 'is_published' in request.data:
+        raw_val = request.data.get('is_published')
+        if not isinstance(raw_val, bool):
+            return Response({'detail': 'is_published must be true or false.'}, status=400)
+        target_published = raw_val
+    else:
+        target_published = True
+
+    store.is_published = target_published
+    store.save(update_fields=['is_published', 'updated_at'])
+    invalidate_store_cache(store.slug)
 
     return Response({
         'slug': store.slug,
         'url_path': '/store/' + store.slug,
-        'is_published': True
+        'is_published': target_published
     })
 
 
@@ -400,6 +415,11 @@ def analytics(request, slug):
 @authentication_classes([])
 @permission_classes([AllowAny])
 def public_store(request, slug):
+    cache_key = public_store_cache_key(slug, request)
+    cached = cache.get(cache_key)
+    if cached is not None:
+        return Response(cached, headers={'X-Cache': 'HIT', 'Cache-Control': 'no-cache'})
+
     store = Store.objects.filter(
         slug=slug,
         is_published=True
@@ -411,7 +431,7 @@ def public_store(request, slug):
             status=404
         )
 
-    return Response({
+    payload = {
         'name': store.name,
         'slug': store.slug,
         'logo': store.logo,
@@ -423,15 +443,17 @@ def public_store(request, slug):
         'theme_settings': store.theme_settings,
         'logo_image': request.build_absolute_uri(store.logo_image.url) if store.logo_image else '',
         'banner_image': request.build_absolute_uri(store.banner_image.url) if store.banner_image else '',
-        'categories': CategorySerializer(store.categories.filter(is_demo=False), many=True).data,
+        'categories': CategorySerializer(store.categories.filter(is_demo=False).order_by('pk'), many=True).data,
         'products': PublicProductSerializer(
             store.products.filter(is_active=True, is_demo=False).filter(
                 Q(category__isnull=True) | Q(category__is_demo=False)
-            ),
+            ).order_by('pk'),
             many=True,
             context={'store': store}
         ).data
-    })
+    }
+    cache.set(cache_key, payload, timeout=django_settings.PUBLIC_CACHE_TTL)
+    return Response(payload, headers={'X-Cache': 'MISS', 'Cache-Control': 'no-cache'})
 
 
 @extend_schema(responses={200: PublicProductSerializer, 404: OpenApiTypes.OBJECT})
@@ -439,10 +461,17 @@ def public_store(request, slug):
 @authentication_classes([])
 @permission_classes([AllowAny])
 def public_product(request, slug, pk):
+    cache_key = public_product_cache_key(slug, pk)
+    cached = cache.get(cache_key)
+    if cached is not None:
+        return Response(cached, headers={'X-Cache': 'HIT', 'Cache-Control': 'no-cache'})
+
     store = Store.objects.filter(slug=slug, is_published=True).first()
     product = Product.objects.filter(store=store, pk=pk, is_active=True, is_demo=False).first() if store else None
     if not product:
         return Response({'detail': 'Product not found.'}, status=404)
     if product.category_id and product.category.is_demo:
         return Response({'detail': 'Product not found.'}, status=404)
-    return Response(PublicProductSerializer(product, context={'store': store}).data)
+    payload = PublicProductSerializer(product, context={'store': store}).data
+    cache.set(cache_key, payload, timeout=django_settings.PUBLIC_CACHE_TTL)
+    return Response(payload, headers={'X-Cache': 'MISS', 'Cache-Control': 'no-cache'})

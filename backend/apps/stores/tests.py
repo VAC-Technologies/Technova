@@ -1594,3 +1594,202 @@ class DataModelIndexTests(APITestCase):
             f.name for f in Store._meta.fields if getattr(f, 'unique', False)
         ]
         self.assertIn('slug', store_unique_names)
+
+
+class PublicStoreCachingTests(APITestCase):
+    def setUp(self):
+        cache.clear()
+        user_model = get_user_model()
+        self.owner_a = user_model.objects.create_user(
+            username='cacheownera', email='cachea@example.com', password='Password123!'
+        )
+        self.owner_b = user_model.objects.create_user(
+            username='cacheownerb', email='cacheb@example.com', password='Password123!'
+        )
+        self.customer = user_model.objects.create_user(
+            username='cachecust', email='cachecust@example.com', password='Password123!'
+        )
+
+        self.store_a = Store.objects.create(owner=self.owner_a, name='Cache Shop A', is_published=True)
+        Membership.objects.create(store=self.store_a, user=self.owner_a, role='owner')
+        self.cat_a = Category.objects.create(store=self.store_a, name='Sweets')
+        self.prod_a = Product.objects.create(
+            store=self.store_a, category=self.cat_a, name='Laddu', sku='LAD-1', price='120.00', stock=5
+        )
+
+        self.store_b = Store.objects.create(owner=self.owner_b, name='Cache Shop B', is_published=True)
+        Membership.objects.create(store=self.store_b, user=self.owner_b, role='owner')
+        self.cat_b = Category.objects.create(store=self.store_b, name='Snacks')
+        self.prod_b = Product.objects.create(
+            store=self.store_b, category=self.cat_b, name='Mixture', sku='MIX-1', price='90.00', stock=8
+        )
+
+    def test_public_store_and_product_caching_hits_and_private_endpoints_never_cached(self):
+        anon = self.client_class()
+        miss_store = anon.get(f'/api/public/stores/{self.store_a.slug}/')
+        self.assertEqual(miss_store.status_code, status.HTTP_200_OK)
+        self.assertEqual(miss_store.headers.get('X-Cache'), 'MISS')
+
+        with self.assertNumQueries(0):
+            hit_store = anon.get(f'/api/public/stores/{self.store_a.slug}/')
+        self.assertEqual(hit_store.status_code, status.HTTP_200_OK)
+        self.assertEqual(hit_store.headers.get('X-Cache'), 'HIT')
+
+        miss_prod = anon.get(f'/api/public/stores/{self.store_a.slug}/products/{self.prod_a.pk}/')
+        self.assertEqual(miss_prod.status_code, status.HTTP_200_OK)
+        self.assertEqual(miss_prod.headers.get('X-Cache'), 'MISS')
+
+        with self.assertNumQueries(0):
+            hit_prod = anon.get(f'/api/public/stores/{self.store_a.slug}/products/{self.prod_a.pk}/')
+        self.assertEqual(hit_prod.status_code, status.HTTP_200_OK)
+        self.assertEqual(hit_prod.headers.get('X-Cache'), 'HIT')
+
+        self.client.force_authenticate(user=self.owner_a)
+        for path in (
+            '/api/stores/',
+            f'/api/stores/{self.store_a.slug}/products/',
+            f'/api/stores/{self.store_a.slug}/analytics/',
+            f'/api/stores/{self.store_a.slug}/orders/',
+        ):
+            res = self.client.get(path)
+            self.assertEqual(res.status_code, status.HTTP_200_OK)
+            self.assertNotIn('X-Cache', res.headers)
+
+    def test_product_stock_and_store_changes_invalidate_cache_immediately(self):
+        anon = self.client_class()
+        self.assertEqual(anon.get(f'/api/public/stores/{self.store_a.slug}/').headers.get('X-Cache'), 'MISS')
+        self.assertEqual(anon.get(f'/api/public/stores/{self.store_a.slug}/').headers.get('X-Cache'), 'HIT')
+
+        # 1. Product update immediately clears cache
+        self.client.force_authenticate(user=self.owner_a)
+        upd = self.client.patch(
+            f'/api/stores/{self.store_a.slug}/products/{self.prod_a.pk}/',
+            {'price': '150.00'},
+            format='json',
+        )
+        self.assertEqual(upd.status_code, status.HTTP_200_OK)
+        after_prod_edit = anon.get(f'/api/public/stores/{self.store_a.slug}/')
+        self.assertEqual(after_prod_edit.headers.get('X-Cache'), 'MISS')
+        self.assertEqual(after_prod_edit.data['products'][0]['price'], '150.00')
+
+        # Re-warm cache before checkout
+        self.assertEqual(anon.get(f'/api/public/stores/{self.store_a.slug}/').headers.get('X-Cache'), 'HIT')
+
+        # 2. Checkout decrements stock -> immediate invalidation
+        cust_client = self.client_class()
+        cust_client.force_authenticate(user=self.customer)
+        order_res = cust_client.post(
+            f'/api/public/stores/{self.store_a.slug}/checkout/',
+            {
+                'customer_name': 'Buyer',
+                'customer_phone': '+919876543210',
+                'delivery_address': {
+                    'line1': '12 Main Rd',
+                    'city': 'Bengaluru',
+                    'postal_code': '560001',
+                    'country': 'India',
+                },
+                'payment_method': 'cod',
+                'items': [{'product_id': self.prod_a.pk, 'quantity': 2}],
+            },
+            HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
+            format='json',
+        )
+        self.assertEqual(order_res.status_code, status.HTTP_201_CREATED)
+        after_checkout = anon.get(f'/api/public/stores/{self.store_a.slug}/')
+        self.assertEqual(after_checkout.headers.get('X-Cache'), 'MISS')
+        self.assertEqual(after_checkout.data['products'][0]['stock'], 3)
+
+        # 3. Cancel order restores stock via F() update -> immediate invalidation
+        self.assertEqual(anon.get(f'/api/public/stores/{self.store_a.slug}/').headers.get('X-Cache'), 'HIT')
+        cancel_res = cust_client.post(f"/api/orders/my/{order_res.data['order_number']}/cancel/", {}, format='json')
+        self.assertEqual(cancel_res.status_code, status.HTTP_200_OK)
+        after_cancel = anon.get(f'/api/public/stores/{self.store_a.slug}/')
+        self.assertEqual(after_cancel.headers.get('X-Cache'), 'MISS')
+        self.assertEqual(after_cancel.data['products'][0]['stock'], 5)
+
+        # 4. Theme update -> immediate invalidation
+        self.assertEqual(anon.get(f'/api/public/stores/{self.store_a.slug}/').headers.get('X-Cache'), 'HIT')
+        theme_res = self.client.patch(
+            f'/api/stores/{self.store_a.slug}/theme/',
+            {'theme': 'premium-dark', 'theme_settings': {'primary_color': '#111111'}},
+            format='json',
+        )
+        self.assertEqual(theme_res.status_code, status.HTTP_200_OK)
+        after_theme = anon.get(f'/api/public/stores/{self.store_a.slug}/')
+        self.assertEqual(after_theme.headers.get('X-Cache'), 'MISS')
+        self.assertEqual(after_theme.data['theme'], 'premium-dark')
+
+    def test_unpublishing_store_removes_it_from_cache_immediately(self):
+        anon = self.client_class()
+        # Warm both store and product caches
+        self.assertEqual(anon.get(f'/api/public/stores/{self.store_a.slug}/').status_code, status.HTTP_200_OK)
+        self.assertEqual(anon.get(f'/api/public/stores/{self.store_a.slug}/').headers.get('X-Cache'), 'HIT')
+        self.assertEqual(
+            anon.get(f'/api/public/stores/{self.store_a.slug}/products/{self.prod_a.pk}/').headers.get('X-Cache'),
+            'MISS',
+        )
+        self.assertEqual(
+            anon.get(f'/api/public/stores/{self.store_a.slug}/products/{self.prod_a.pk}/').headers.get('X-Cache'),
+            'HIT',
+        )
+
+        # Unpublish via DELETE /publish/
+        self.client.force_authenticate(user=self.owner_a)
+        unpub = self.client.delete(f'/api/stores/{self.store_a.slug}/publish/')
+        self.assertEqual(unpub.status_code, status.HTTP_200_OK)
+        self.assertFalse(unpub.data['is_published'])
+
+        self.assertEqual(anon.get(f'/api/public/stores/{self.store_a.slug}/').status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(
+            anon.get(f'/api/public/stores/{self.store_a.slug}/products/{self.prod_a.pk}/').status_code,
+            status.HTTP_404_NOT_FOUND,
+        )
+
+        # Republish, re-warm, then unpublish via POST {is_published: false}
+        repub = self.client.post(f'/api/stores/{self.store_a.slug}/publish/', {}, format='json')
+        self.assertEqual(repub.status_code, status.HTTP_200_OK)
+        self.assertEqual(anon.get(f'/api/public/stores/{self.store_a.slug}/').status_code, status.HTTP_200_OK)
+        self.assertEqual(anon.get(f'/api/public/stores/{self.store_a.slug}/').headers.get('X-Cache'), 'HIT')
+
+        unpub_post = self.client.post(
+            f'/api/stores/{self.store_a.slug}/publish/', {'is_published': False}, format='json'
+        )
+        self.assertEqual(unpub_post.status_code, status.HTTP_200_OK)
+        self.assertEqual(anon.get(f'/api/public/stores/{self.store_a.slug}/').status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_store_cache_isolation_across_tenants(self):
+        anon = self.client_class()
+        self.assertEqual(anon.get(f'/api/public/stores/{self.store_a.slug}/').headers.get('X-Cache'), 'MISS')
+        self.assertEqual(anon.get(f'/api/public/stores/{self.store_b.slug}/').headers.get('X-Cache'), 'MISS')
+
+        res_a = anon.get(f'/api/public/stores/{self.store_a.slug}/')
+        res_b = anon.get(f'/api/public/stores/{self.store_b.slug}/')
+        self.assertEqual(res_a.headers.get('X-Cache'), 'HIT')
+        self.assertEqual(res_b.headers.get('X-Cache'), 'HIT')
+        self.assertEqual(res_a.data['products'][0]['name'], 'Laddu')
+        self.assertEqual(res_b.data['products'][0]['name'], 'Mixture')
+
+        # Updating store A leaves store B cache warm and isolated
+        self.client.force_authenticate(user=self.owner_a)
+        self.client.patch(
+            f'/api/stores/{self.store_a.slug}/products/{self.prod_a.pk}/',
+            {'name': 'Motichoor Laddu'},
+            format='json',
+        )
+        res_a_after = anon.get(f'/api/public/stores/{self.store_a.slug}/')
+        res_b_after = anon.get(f'/api/public/stores/{self.store_b.slug}/')
+        self.assertEqual(res_a_after.headers.get('X-Cache'), 'MISS')
+        self.assertEqual(res_a_after.data['products'][0]['name'], 'Motichoor Laddu')
+        self.assertEqual(res_b_after.headers.get('X-Cache'), 'HIT')
+        self.assertEqual(res_b_after.data['products'][0]['name'], 'Mixture')
+
+    def test_build_caches_uses_redis_when_redis_url_set_and_locmem_otherwise(self):
+        from config.settings import build_caches
+
+        redis_cfg = build_caches('redis://redis:6379/0')
+        self.assertEqual(redis_cfg['default']['BACKEND'], 'django.core.cache.backends.redis.RedisCache')
+        self.assertEqual(redis_cfg['default']['LOCATION'], 'redis://redis:6379/0')
+
+        mem_cfg = build_caches('')
+        self.assertEqual(mem_cfg['default']['BACKEND'], 'django.core.cache.backends.locmem.LocMemCache')

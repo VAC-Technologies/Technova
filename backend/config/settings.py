@@ -287,6 +287,28 @@ MEDIA_ROOT = BASE_DIR / 'media'
 # https://docs.djangoproject.com/en/5.0/ref/settings/#default-auto-field
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
+
+
+def build_caches(redis_url: str):
+    """Use Redis when REDIS_URL is configured; otherwise fall back to local memory cache."""
+    if redis_url:
+        return {
+            'default': {
+                'BACKEND': 'django.core.cache.backends.redis.RedisCache',
+                'LOCATION': redis_url,
+            }
+        }
+    return {
+        'default': {
+            'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
+            'LOCATION': 'technova-local-cache',
+        }
+    }
+
+
+REDIS_URL = os.getenv('REDIS_URL', '').strip()
+PUBLIC_CACHE_TTL = max(1, int(os.getenv('PUBLIC_CACHE_TTL', '60')))
+CACHES = build_caches('' if _is_testing else REDIS_URL)
 CORS_ALLOWED_ORIGINS = [origin.strip() for origin in os.getenv(
     'CORS_ALLOWED_ORIGINS',
     'http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174'
