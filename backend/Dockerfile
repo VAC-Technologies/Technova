@@ -21,7 +21,7 @@ COPY . .
 RUN DJANGO_DEBUG=false DJANGO_SECRET_KEY=build-only-placeholder python manage.py collectstatic --noinput
 
 # Ensure ownership and permissions for the non-root application user
-RUN chown -R appuser:appgroup /app
+RUN mkdir -p /app/media && chown -R appuser:appgroup /app
 
 USER appuser
 
