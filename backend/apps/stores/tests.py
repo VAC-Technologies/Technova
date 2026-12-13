@@ -449,6 +449,66 @@ class ProductImportTests(APITestCase):
         self.assertEqual(response.status_code,status.HTTP_200_OK)
         self.assertEqual(response.data['valid_rows'],1)
 
+    def test_auto_matches_arbitrary_columns_and_supports_manual_mapping(self):
+        csv=b'Item Title,Rate (INR),Qty Available,Product Group,Extra Note\nTirupati Laddu,180.00,40,Tea,Fresh batch\n'
+        auto_res=self.upload(csv)
+        self.assertEqual(auto_res.status_code,status.HTTP_200_OK)
+        self.assertEqual(auto_res.data['valid_rows'],1)
+        self.assertEqual(auto_res.data['column_mapping']['name'],'Item Title')
+        self.assertEqual(auto_res.data['column_mapping']['price'],'Rate (INR)')
+        self.assertEqual(auto_res.data['column_mapping']['stock'],'Qty Available')
+        self.assertEqual(auto_res.data['column_mapping']['category'],'Product Group')
+        self.assertEqual(auto_res.data['headers'],['Item Title','Rate (INR)','Qty Available','Product Group','Extra Note'])
+
+        ambiguous=b'Col A,Col B,Col C,Col D\nMysore Pak,220.00,15,Tea\n'
+        unmapped=self.upload(ambiguous)
+        self.assertEqual(unmapped.status_code,status.HTTP_207_MULTI_STATUS)
+        self.assertEqual(unmapped.data['headers'],['Col A','Col B','Col C','Col D'])
+
+        file=SimpleUploadedFile('ambiguous.csv',ambiguous,content_type='text/csv')
+        mapped_res=self.client.post(
+            '/api/stores/importer-shop/products/import/',
+            {
+                'file':file,
+                'commit':'true',
+                'column_mapping':json.dumps({'name':'Col A','price':'Col B','stock':'Col C','category':'Col D'}),
+            },
+            format='multipart',
+        )
+        self.assertEqual(mapped_res.status_code,status.HTTP_200_OK)
+        self.assertEqual(mapped_res.data['successful_rows'],1)
+        self.assertEqual(Product.objects.get(store=self.store,name='Mysore Pak').stock,15)
+
+    def test_missing_categories_preview_and_create_only_on_confirm(self):
+        csv=b'name,price,stock,category\nLaddu,180.00,20,Temple Sweets\nHalwa,240.00,10,Ghee Specials\n'
+        preview_strict=self.upload(csv)
+        self.assertEqual(preview_strict.status_code,status.HTTP_207_MULTI_STATUS)
+        self.assertEqual(preview_strict.data['missing_categories'],['Temple Sweets','Ghee Specials'])
+        self.assertFalse(Category.objects.filter(store=self.store,name='Temple Sweets').exists())
+
+        file_preview=SimpleUploadedFile('sweets.csv',csv,content_type='text/csv')
+        preview_create=self.client.post(
+            '/api/stores/importer-shop/products/import/',
+            {'file':file_preview,'commit':'false','create_missing_categories':'true'},
+            format='multipart',
+        )
+        self.assertEqual(preview_create.status_code,status.HTTP_200_OK)
+        self.assertEqual(preview_create.data['valid_rows'],2)
+        self.assertEqual(preview_create.data['missing_categories'],['Temple Sweets','Ghee Specials'])
+        self.assertFalse(Category.objects.filter(store=self.store,name='Temple Sweets').exists())
+
+        file_commit=SimpleUploadedFile('sweets.csv',csv,content_type='text/csv')
+        committed=self.client.post(
+            '/api/stores/importer-shop/products/import/',
+            {'file':file_commit,'commit':'true','create_missing_categories':'true'},
+            format='multipart',
+        )
+        self.assertEqual(committed.status_code,status.HTTP_200_OK)
+        self.assertEqual(committed.data['successful_rows'],2)
+        self.assertEqual(len(committed.data['created_categories']),2)
+        self.assertTrue(Category.objects.filter(store=self.store,name='Temple Sweets').exists())
+        self.assertEqual(Product.objects.get(store=self.store,name='Laddu').category.name,'Temple Sweets')
+
     def test_xlsx_template_is_store_authorized_and_uses_existing_category(self):
         response=self.client.get('/api/stores/importer-shop/products/import/template/')
         self.assertEqual(response.status_code,status.HTTP_200_OK)
